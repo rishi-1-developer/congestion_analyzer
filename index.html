@@ -1,0 +1,975 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <title>Route Finder</title>
+  <meta charset="utf-8" />
+
+  <style>
+    body {
+      font-family: Arial, sans-serif;
+    }
+    #controls {
+      margin-bottom: 10px;
+    }
+    input {
+      width: 300px;
+      padding: 6px;
+      margin-right: 5px;
+    }
+    button {
+      padding: 6px 12px;
+    }
+    #map {
+      height: 600px;
+      width: 100%;
+    }
+    .btnToggle {
+      padding: 6px 12px;
+      border: 1px solid #bbb;
+      background: #f7f7f7;
+      cursor: pointer;
+    }
+    .btnToggle.active {
+      border-color: #111;
+      background: #e9e9e9;
+      font-weight: 700;
+    }
+  </style>
+
+  <!-- ✅ IMPORTANT: geometry + places + callback -->
+  <script
+    src="https://maps.googleapis.com/maps/api/js?key=AIzaSyDe0YsQKHUasnqU6jnQiTIbvtbleBrqwuU&libraries=places,geometry&callback=initMap"
+    async
+    defer>
+  </script>
+</head>
+
+<body>
+
+<h2>Traffic Command Center</h2>
+
+<div id="controls">
+  <input id="origin" placeholder="Start location">
+  <input id="destination" placeholder="End location">
+  <button id="findRoute" disabled>Find Route</button>
+</div>
+
+<div id="controls" style="display:flex; gap:10px; align-items:center; flex-wrap:wrap;">
+  <input type="file" id="locationsFile" accept=".csv,.xlsx,.xlsm" />
+  <button id="uploadLocations">Upload Locations</button>
+  <button id="refreshLocations">Refresh Saved Locations</button>
+  <button id="showCongestion" disabled>Show Congestion Points</button>
+  <label style="display:flex; gap:6px; align-items:center;">
+    <span>Radius (m)</span>
+    <input id="radiusM" type="number" value="250" style="width:120px;" />
+  </label>
+</div>
+
+<div id="controls" style="display:flex; gap:10px; align-items:center; flex-wrap:wrap;">
+  <button id="modeInflow" class="btnToggle active">Inflow Mode</button>
+  <button id="modeEvac" class="btnToggle">Exit / Emergency Mode</button>
+  <div style="margin-left:auto; border:1px solid #ddd; padding:6px 10px; background:#fafafa;">
+    <b>Last updated:</b> <span id="lastUpdated">-</span>
+    &nbsp;|&nbsp;
+    <b>Next refresh:</b> <span id="refreshCountdown">-</span>s
+  </div>
+</div>
+
+<div id="controls" style="display:flex; gap:10px; align-items:center; flex-wrap:wrap;">
+  <div style="border:1px solid #ddd; padding:6px 10px; background:#fafafa;">
+    <b>Legend:</b>
+    <span style="margin-left:8px; color:#0aa84f; font-weight:700;">GREEN</span>
+    <span style="margin-left:8px; color:#f6c400; font-weight:700;">YELLOW</span>
+    <span style="margin-left:8px; color:#d10000; font-weight:700;">RED</span>
+  </div>
+  <label style="display:flex; gap:6px; align-items:center;">
+    <b>What-if:</b>
+    <span>Blacklist segment(s)</span>
+    <input id="blockedSegments" placeholder="e.g. bridge, toll, ring road" style="width:360px;" />
+  </label>
+  <button id="applyBlocked">Apply</button>
+  <button id="clearBlocked">Clear</button>
+  <button id="clearFocus">Clear Focus</button>
+</div>
+
+<div id="controls" style="display:flex; gap:20px; flex-wrap:wrap;">
+  <div style="min-width:320px; flex:1;">
+    <h3>Top 10 Congested Routes</h3>
+    <div id="top10List" style="border:1px solid #ddd; padding:10px; height:220px; overflow:auto;"></div>
+  </div>
+  <div style="min-width:320px; flex:1;">
+    <h3>Corridors</h3>
+    <div id="corridorList" style="border:1px solid #ddd; padding:10px; height:220px; overflow:auto;"></div>
+  </div>
+  <div style="min-width:320px; flex:1;">
+    <h3>Best Preferred Routes</h3>
+    <div id="excelRoutesList" style="border:1px solid #ddd; padding:10px; height:220px; overflow:auto;"></div>
+  </div>
+</div>
+
+<div id="controls" style="display:flex; gap:20px; flex-wrap:wrap;">
+  <div style="min-width:320px; flex:1;">
+    <h3>Congestion Points</h3>
+    <div id="congestionList" style="border:1px solid #ddd; padding:10px; height:160px; overflow:auto;"></div>
+  </div>
+  <div style="min-width:320px; flex:1;">
+    <h3>Mitigation / Action Plan</h3>
+    <textarea id="mitigationOutput" style="width:100%; height:160px;" readonly></textarea>
+  </div>
+</div>
+
+<div id="controls" style="display:flex; gap:10px; align-items:center; flex-wrap:wrap;">
+  <div id="alertBanner" style="display:none; background:#ffe7e7; border:1px solid #ff5b5b; padding:8px 10px; width:100%;">
+    <b>ALERT:</b> <span id="alertText"></span>
+  </div>
+</div>
+
+<div id="map"></div>
+
+<script>
+let originPlace = null;
+let destinationPlace = null;
+let map = null;
+let currentPolyline = null;
+let trafficLayer = null;
+let savedMarkers = new Map();
+let congestionMarkers = [];
+let monitorPolylines = [];
+let odPolylines = [];
+let excelPolylines = [];
+let excelLabelMarkers = [];
+let excelInfoWindow = null;
+let commandTimer = null;
+let countdownTimer = null;
+let refreshEverySec = 60;
+let nextRefreshAtMs = 0;
+let appMode = "INFLOW";
+let activeBlockedSegments = "";
+let focusedPolylineId = null;
+let pairToPolylineId = new Map();
+let polylineIdToPolyline = new Map();
+let baselineTop10 = null;
+let baselineCorridors = null;
+const API_BASE = window.location.origin;
+let monitorTimer = null;
+
+/* ---------------- MAP INIT ---------------- */
+function initMap() {
+  map = new google.maps.Map(document.getElementById("map"), {
+    zoom: 13,
+    center: { lat: 25.45, lng: 81.84 } // Prayagraj default
+  });
+
+  trafficLayer = new google.maps.TrafficLayer();
+  trafficLayer.setMap(map);
+
+  excelInfoWindow = new google.maps.InfoWindow();
+
+  const originInput = document.getElementById("origin");
+  const destInput = document.getElementById("destination");
+
+  const originAutocomplete = new google.maps.places.Autocomplete(originInput);
+  const destAutocomplete = new google.maps.places.Autocomplete(destInput);
+
+  originAutocomplete.addListener("place_changed", () => {
+    originPlace = originAutocomplete.getPlace();
+    console.log("Origin:", originPlace);
+    validateInputs();
+  });
+
+  destAutocomplete.addListener("place_changed", () => {
+    destinationPlace = destAutocomplete.getPlace();
+    console.log("Destination:", destinationPlace);
+    validateInputs();
+    runExcelRoutingOnce();
+  });
+
+  document.getElementById("findRoute").addEventListener("click", findRoute);
+
+  document.getElementById("uploadLocations").addEventListener("click", uploadLocations);
+  document.getElementById("refreshLocations").addEventListener("click", loadSavedLocations);
+  document.getElementById("showCongestion").addEventListener("click", showCongestionPoints);
+
+  document.getElementById("modeInflow").addEventListener("click", () => setAppMode("INFLOW"));
+  document.getElementById("modeEvac").addEventListener("click", () => setAppMode("EVAC"));
+  document.getElementById("applyBlocked").addEventListener("click", () => {
+    activeBlockedSegments = (document.getElementById("blockedSegments").value || "").trim();
+    runExcelRoutingOnce();
+  });
+  document.getElementById("clearBlocked").addEventListener("click", () => {
+    document.getElementById("blockedSegments").value = "";
+    activeBlockedSegments = "";
+    runExcelRoutingOnce();
+  });
+  document.getElementById("clearFocus").addEventListener("click", () => {
+    focusedPolylineId = null;
+    applyFocus();
+  });
+
+  loadSavedLocations().then(() => startCommandCenter());
+}
+
+function setAppMode(mode) {
+  appMode = mode;
+  document.getElementById("modeInflow").classList.toggle("active", mode === "INFLOW");
+  document.getElementById("modeEvac").classList.toggle("active", mode === "EVAC");
+  runExcelRoutingOnce();
+}
+
+function startCommandCenter() {
+  if (commandTimer) clearInterval(commandTimer);
+  if (countdownTimer) clearInterval(countdownTimer);
+  runExcelRoutingOnce();
+  commandTimer = setInterval(runExcelRoutingOnce, refreshEverySec * 1000);
+  countdownTimer = setInterval(updateCountdown, 1000);
+  startMonitor();
+}
+
+function updateCountdown() {
+  const el = document.getElementById("refreshCountdown");
+  if (!nextRefreshAtMs) {
+    el.textContent = "-";
+    return;
+  }
+  const left = Math.max(0, Math.round((nextRefreshAtMs - Date.now()) / 1000));
+  el.textContent = String(left);
+}
+
+function severityStroke(sev) {
+  if (sev === "RED") return "#d10000";
+  if (sev === "YELLOW") return "#f6c400";
+  return "#0aa84f";
+}
+
+function clearExcelOverlays() {
+  clearPolylines(excelPolylines);
+  excelLabelMarkers.forEach(m => m.setMap(null));
+  excelLabelMarkers.length = 0;
+  pairToPolylineId = new Map();
+  polylineIdToPolyline = new Map();
+}
+
+function applyFocus() {
+  polylineIdToPolyline.forEach((pl, id) => {
+    const isFocus = focusedPolylineId && id === focusedPolylineId;
+    const anyFocus = !!focusedPolylineId;
+    pl.setOptions({
+      strokeOpacity: !anyFocus ? (pl._baseOpacity || 0.85) : (isFocus ? 0.95 : 0.10),
+      strokeWeight: !anyFocus ? (pl._baseWeight || 4) : (isFocus ? (pl._baseWeight || 4) + 2 : 3)
+    });
+  });
+}
+
+async function runExcelRoutingOnce() {
+  const params = [];
+  params.push(`alternatives=3`);
+
+  const destPid = destinationPlace?.place_id;
+  const destLabel = destinationPlace?.name || null;
+
+  if (appMode === "EVAC") {
+    if (!destPid) {
+      document.getElementById("top10List").innerHTML = "Select a destination for Exit / Emergency mode.";
+      document.getElementById("corridorList").innerHTML = "-";
+      document.getElementById("excelRoutesList").innerHTML = "-";
+      clearExcelOverlays();
+      return;
+    }
+    params.push(`evacuation=true`);
+    params.push(`destination_place_id=${encodeURIComponent(destPid)}`);
+    if (destLabel) params.push(`destination_label=${encodeURIComponent(destLabel)}`);
+  } else {
+    if (destPid) {
+      params.push(`destination_place_id=${encodeURIComponent(destPid)}`);
+      if (destLabel) params.push(`destination_label=${encodeURIComponent(destLabel)}`);
+    }
+  }
+
+  if (activeBlockedSegments) {
+    params.push(`blocked_segments=${encodeURIComponent(activeBlockedSegments)}`);
+  }
+
+  const url = `${API_BASE}/excel/routes?${params.join("&")}`;
+
+  let data = null;
+  try {
+    const res = await fetch(url);
+    if (!res.ok) {
+      return;
+    }
+    data = await res.json();
+  } catch (e) {
+    return;
+  }
+
+  nextRefreshAtMs = Date.now() + refreshEverySec * 1000;
+  updateCountdown();
+  document.getElementById("lastUpdated").textContent = data.generated_at ? String(data.generated_at) : "-";
+
+  if (!activeBlockedSegments) {
+    baselineTop10 = data.top10 || null;
+    baselineCorridors = data.corridors || null;
+  }
+
+  renderDashboard(data);
+  renderExcelRoutes(data);
+}
+
+function renderDashboard(data) {
+  const top10 = Array.isArray(data.top10) ? data.top10 : [];
+  const corridors = Array.isArray(data.corridors) ? data.corridors : [];
+
+  const topHtml = [];
+  top10.forEach((t, idx) => {
+    const color = severityStroke(t.severity);
+    const pairKey = `${t.start} -> ${t.end}`;
+    let delta = "";
+    if (activeBlockedSegments && Array.isArray(baselineTop10)) {
+      const b = baselineTop10.find(x => (x.start === t.start && x.end === t.end));
+      if (b) {
+        const d = (t.congestion_ratio - (b.congestion_ratio || 0));
+        delta = ` <span style="color:#555;">(Δ ${(d >= 0 ? "+" : "")}${d.toFixed(2)})</span>`;
+      }
+    }
+    topHtml.push(
+      `<div data-pair="${encodeURIComponent(pairKey)}" style="cursor:pointer; margin-bottom:10px; border-bottom:1px solid #eee; padding-bottom:8px;">
+        <b style="color:${color};">${idx + 1}. ${t.start} → ${t.end}</b>${delta}<br/>
+        severity: <b style="color:${color};">${t.severity}</b> | delay: ${Math.round(t.extra_delay_min || 0)} min | confidence: ${Math.round(t.confidence || 0)}%<br/>
+        alternate: ${t.suggested_alternate ? String(t.suggested_alternate) : "-"}
+      </div>`
+    );
+  });
+  document.getElementById("top10List").innerHTML = topHtml.join("\n") || "No routes yet.";
+
+  Array.from(document.querySelectorAll("#top10List [data-pair]"))
+    .forEach(el => {
+      el.addEventListener("click", () => {
+        const pairKey = decodeURIComponent(el.getAttribute("data-pair"));
+        const pid = pairToPolylineId.get(pairKey);
+        if (pid) {
+          focusedPolylineId = pid;
+          applyFocus();
+        }
+      });
+    });
+
+  const corHtml = [];
+  corridors.forEach((c) => {
+    const color = severityStroke(c.severity);
+    let delta = "";
+    if (activeBlockedSegments && Array.isArray(baselineCorridors)) {
+      const b = baselineCorridors.find(x => x.corridor === c.corridor);
+      if (b) {
+        const d = (c.avg_congestion_ratio - (b.avg_congestion_ratio || 0));
+        delta = ` <span style="color:#555;">(Δ ${(d >= 0 ? "+" : "")}${d.toFixed(2)})</span>`;
+      }
+    }
+    corHtml.push(
+      `<div style="margin-bottom:10px; border-bottom:1px solid #eee; padding-bottom:8px;">
+        <b>${c.corridor}</b> — <b style="color:${color};">${c.severity}</b>${delta}<br/>
+        avg delay: +${Math.round(c.avg_extra_delay_min || 0)} min | avg ratio: ${(c.avg_congestion_ratio || 0).toFixed(2)}
+      </div>`
+    );
+  });
+  document.getElementById("corridorList").innerHTML = corHtml.join("\n") || "No corridor data yet.";
+}
+
+function renderExcelRoutes(data) {
+  clearExcelOverlays();
+
+  const bundles = Array.isArray(data.routes) ? data.routes : [];
+  const bounds = new google.maps.LatLngBounds();
+  const listHtml = [];
+  let anyPath = false;
+
+  bundles.forEach((b, bIdx) => {
+    const startLabel = (b.start && b.start.name) ? b.start.name : ((b.start && b.start.zone) ? b.start.zone : b.start_corridor);
+    const endLabel = (b.end && b.end.label) ? b.end.label : ((b.end && b.end.name) ? b.end.name : ((b.end && b.end.zone) ? b.end.zone : b.end_corridor));
+    const pairKey = `${startLabel} -> ${endLabel}`;
+
+    const v = b.best;
+    if (!v || !v.polyline) {
+      return;
+    }
+
+    const sevColor = severityStroke(v.severity);
+    const pid = `${bIdx}:best`;
+
+    const path = google.maps.geometry.encoding.decodePath(v.polyline);
+    path.forEach(pt => bounds.extend(pt));
+    anyPath = true;
+
+    const stroke = v.blocked ? "#666" : sevColor;
+    const dashed = !!v.blocked;
+    const icons = dashed ? [{
+      icon: {
+        path: "M 0,-1 0,1",
+        strokeOpacity: 1,
+        scale: 3
+      },
+      offset: "0",
+      repeat: "18px"
+    }] : [];
+
+    const pl = new google.maps.Polyline({
+      path,
+      geodesic: true,
+      strokeColor: stroke,
+      strokeOpacity: 0.90,
+      strokeWeight: 6,
+      icons,
+      map
+    });
+    pl._baseWeight = 6;
+    pl._baseOpacity = 0.90;
+    polylineIdToPolyline.set(pid, pl);
+    excelPolylines.push(pl);
+
+    const mid = path[Math.floor(path.length / 2)];
+    const marker = new google.maps.Marker({
+      position: mid,
+      map,
+      label: {
+        text: `${data.mode === "EVAC" ? "EVAC " : ""}${bIdx + 1} BEST`,
+        color: "#111",
+        fontSize: "12px",
+        fontWeight: "700"
+      },
+      icon: {
+        path: google.maps.SymbolPath.CIRCLE,
+        scale: 0,
+        strokeOpacity: 0
+      }
+    });
+    excelLabelMarkers.push(marker);
+
+    const km = Math.round((v.distance_m || 0) / 100) / 10;
+    const delay = Math.round(v.extra_delay_min || 0);
+    const bottleneck = v.bottleneck ? String(v.bottleneck) : "-";
+    const blocked = v.blocked ? `YES (${v.blocked_by || ""})` : "NO";
+    const title = data.mode === "EVAC" ? "EVACUATION ROUTE" : "BEST PREFERRED ROUTE";
+
+    const tooltipHtml = `<div style="min-width:240px;">
+      <b>${title}</b><br/>
+      <b>${startLabel} → ${endLabel}</b><br/>
+      severity: <b style="color:${sevColor};">${v.severity}</b> | confidence: ${Math.round(v.confidence || 0)}%<br/>
+      distance: ${km} km | delay: +${delay} min | ratio: ${(v.congestion_ratio || 0).toFixed(2)}<br/>
+      bottleneck: ${bottleneck}<br/>
+      blocked: ${blocked}
+    </div>`;
+
+    pl.addListener("mouseover", (evt) => {
+      excelInfoWindow.setContent(tooltipHtml);
+      excelInfoWindow.setPosition(evt.latLng);
+      excelInfoWindow.open({ map });
+    });
+    pl.addListener("mouseout", () => {
+      excelInfoWindow.close();
+    });
+    pl.addListener("click", () => {
+      focusedPolylineId = pid;
+      applyFocus();
+    });
+
+    listHtml.push(
+      `<div style="margin-bottom:10px; border-bottom:1px solid #eee; padding-bottom:8px;">
+        <b>${bIdx + 1}. ${startLabel} → ${endLabel}</b><br/>
+        <div data-pid="${pid}" style="cursor:pointer; margin-top:6px; padding:6px 8px; border:1px solid #eee;">
+          <b style="color:${stroke};">BEST</b>
+          &nbsp;|&nbsp; delay: +${delay} min
+          &nbsp;|&nbsp; ratio: ${(v.congestion_ratio || 0).toFixed(2)}
+          &nbsp;|&nbsp; conf: ${Math.round(v.confidence || 0)}%
+        </div>
+      </div>`
+    );
+
+    pairToPolylineId.set(pairKey, pid);
+  });
+
+  document.getElementById("excelRoutesList").innerHTML = listHtml.join("\n") || "No routes yet.";
+  Array.from(document.querySelectorAll("#excelRoutesList [data-pid]"))
+    .forEach(el => {
+      el.addEventListener("click", () => {
+        const pid = el.getAttribute("data-pid");
+        if (pid) {
+          focusedPolylineId = pid;
+          applyFocus();
+        }
+      });
+    });
+
+  if (anyPath) {
+    map.fitBounds(bounds);
+  }
+  applyFocus();
+}
+
+/* ---------------- VALIDATION ---------------- */
+function validateInputs() {
+  document.getElementById("findRoute").disabled =
+    !(originPlace?.place_id && destinationPlace?.place_id);
+
+  document.getElementById("showCongestion").disabled =
+    !(originPlace?.place_id && destinationPlace?.place_id);
+}
+
+/* ---------------- FETCH ROUTE ---------------- */
+async function findRoute() {
+  if (!originPlace || !destinationPlace) {
+    alert("Select valid locations from dropdown");
+    return;
+  }
+
+  const url = `${API_BASE}/get-routes` +
+    `?origin_place_id=${originPlace.place_id}` +
+    `&destination_place_id=${destinationPlace.place_id}`;
+
+  console.log("Calling API:", url);
+
+  const res = await fetch(url);
+  const data = await res.json();
+
+  console.log("API response:", data);
+
+  if (!data.best_route || !data.best_route.polyline) {
+    alert("No route returned from API");
+    return;
+  }
+
+  drawODRoutes(data.all_routes || []);
+}
+
+function drawODRoutes(routes) {
+  clearPolylines(odPolylines);
+  if (!Array.isArray(routes) || routes.length === 0) {
+    return;
+  }
+
+  const redThreshold = 0.35;
+  const yellowThreshold = 0.15;
+
+  const normalized = routes.map(r => {
+    const base = r.duration_s || 0;
+    const traffic = (r.duration_in_traffic_s ?? r.duration_s ?? 0);
+    const ratio = base > 0 ? Math.max(0, (traffic - base) / base) : 0;
+    return { ...r, _traffic: traffic, _ratio: ratio };
+  });
+
+  normalized.sort((a, b) => (a._traffic - b._traffic));
+  const best = normalized[0];
+
+  const bounds = new google.maps.LatLngBounds();
+
+  const html = [];
+  normalized.slice(0, 3).forEach((r, idx) => {
+    const isBest = r.polyline === best.polyline;
+    const severity = r._ratio >= redThreshold ? "RED" : (r._ratio >= yellowThreshold ? "YELLOW" : "GREEN");
+    const stroke = severity === "RED" ? "#d10000" : (severity === "YELLOW" ? "#f6c400" : "#0aa84f");
+    const weight = isBest ? 7 : 5;
+
+    const path = google.maps.geometry.encoding.decodePath(r.polyline);
+    path.forEach(pt => bounds.extend(pt));
+
+    const pl = new google.maps.Polyline({
+      path,
+      geodesic: true,
+      strokeColor: stroke,
+      strokeOpacity: 0.9,
+      strokeWeight: weight,
+      map
+    });
+    odPolylines.push(pl);
+
+    const minsTraffic = Math.round((r._traffic || 0) / 60);
+    const minsBase = Math.round((r.duration_s || 0) / 60);
+    const summary = r.summary || `Route ${idx + 1}`;
+    html.push(`<div style="margin-bottom:10px; border-bottom:1px solid #eee; padding-bottom:8px;">
+      <b style="color:${stroke};">${isBest ? "BEST" : severity}: ${summary}</b><br/>
+      duration: ${minsBase} min, traffic: ${minsTraffic} min<br/>
+      congestion_ratio: ${(r._ratio || 0).toFixed(2)}
+    </div>`);
+  });
+
+  document.getElementById("congestionList").innerHTML = html.join("\n");
+  map.fitBounds(bounds);
+}
+
+function clearMarkers(markers) {
+  markers.forEach(m => m.setMap(null));
+  markers.length = 0;
+}
+
+function clearPolylines(polylines) {
+  polylines.forEach(p => p.setMap(null));
+  polylines.length = 0;
+}
+
+async function uploadLocations() {
+  const fileInput = document.getElementById("locationsFile");
+  const f = fileInput.files?.[0];
+  if (!f) {
+    alert("Choose a .csv or .xlsx file first");
+    return;
+  }
+
+  const form = new FormData();
+  form.append("file", f);
+
+  const res = await fetch(`${API_BASE}/locations/upload?mode=merge`, {
+    method: "POST",
+    body: form
+  });
+
+  if (!res.ok) {
+    const err = await res.text();
+    alert(`Upload failed: ${err}`);
+    return;
+  }
+
+  await loadSavedLocations();
+  alert("Locations uploaded and saved.");
+}
+
+async function loadSavedLocations() {
+  savedMarkers.forEach(m => m.setMap(null));
+  savedMarkers.clear();
+
+  const res = await fetch(`${API_BASE}/locations`);
+  if (!res.ok) {
+    return;
+  }
+  const locations = await res.json();
+
+  locations.forEach(loc => {
+    const marker = new google.maps.Marker({
+      position: { lat: loc.lat, lng: loc.lon },
+      map,
+      title: `${loc.name || ""}${loc.zone ? " (" + loc.zone + ")" : ""}`
+    });
+    savedMarkers.set(loc.id, marker);
+  });
+}
+
+function startMonitor() {
+  if (monitorTimer) {
+    clearInterval(monitorTimer);
+  }
+  runMonitorOnce();
+  monitorTimer = setInterval(runMonitorOnce, 60000);
+}
+
+async function runMonitorOnce() {
+  if (savedMarkers.size === 0) {
+    return;
+  }
+
+  clearPolylines(monitorPolylines);
+
+  const redThreshold = 0.35;
+  const yellowThreshold = 0.15;
+  const url = `${API_BASE}/monitor/top?limit=10&threshold_ratio=${redThreshold}&probe_m=1200`;
+  const res = await fetch(url);
+  if (!res.ok) {
+    return;
+  }
+  const data = await res.json();
+  const items = data.items || [];
+
+  const redItems = items.filter(x => (x.best_route?.congestion_ratio ?? 0) >= redThreshold);
+  const yellowItems = items.filter(x => {
+    const r = (x.best_route?.congestion_ratio ?? 0);
+    return r >= yellowThreshold && r < redThreshold;
+  });
+
+  const banner = document.getElementById("alertBanner");
+  const alertText = document.getElementById("alertText");
+  if (redItems.length > 0 || yellowItems.length > 0) {
+    banner.style.display = "block";
+    const parts = [];
+    if (redItems.length > 0) parts.push(`${redItems.length} RED (congested)`);
+    if (yellowItems.length > 0) parts.push(`${yellowItems.length} YELLOW (slow)`);
+    alertText.textContent = `${parts.join(", ")} in Top 10.`;
+  } else {
+    banner.style.display = "none";
+    alertText.textContent = "";
+  }
+
+  // Update marker colors based on status
+  items.forEach((it) => {
+    const marker = savedMarkers.get(it.location.id);
+    if (!marker) return;
+    const ratio = (it.best_route?.congestion_ratio ?? 0);
+    const severity = ratio >= redThreshold ? "red" : (ratio >= yellowThreshold ? "yellow" : "green");
+    const fill = severity === "red" ? "#ff2d2d" : (severity === "yellow" ? "#f6c400" : "#1aa64a");
+    marker.setIcon({
+      path: google.maps.SymbolPath.CIRCLE,
+      scale: 7,
+      fillColor: fill,
+      fillOpacity: 1,
+      strokeColor: "#111",
+      strokeWeight: 1
+    });
+  });
+
+  // Plot probe routes and build list
+  const html = [];
+  const mitigationBlocks = [];
+  items.forEach((it, idx) => {
+    const loc = it.location;
+    const label = (loc.name && String(loc.name).trim())
+      ? String(loc.name).trim()
+      : ((loc.zone && String(loc.zone).trim()) ? `${String(loc.zone).trim()} #${loc.id}` : `ID ${loc.id}`);
+    const ratio = (it.best_route?.congestion_ratio ?? 0).toFixed(2);
+    const r = (it.best_route?.congestion_ratio ?? 0);
+    const severity = r >= redThreshold ? "RED" : (r >= yellowThreshold ? "YELLOW" : "GREEN");
+    const statusColor = severity === "RED" ? "#c80000" : (severity === "YELLOW" ? "#9a6b00" : "#0a7a2a");
+
+    html.push(`<div style="margin-bottom:10px; border-bottom:1px solid #eee; padding-bottom:8px;">
+      <b style="color:${statusColor};">${idx + 1}. ${label}</b><br/>
+      zone: ${loc.zone || "-"}<br/>
+      status: <b style="color:${statusColor};">${severity}</b><br/>
+      congestion_ratio: ${ratio}
+    </div>`);
+
+    if (it.mitigation) {
+      mitigationBlocks.push(it.mitigation);
+    }
+
+    const routes = [it.best_route, ...(it.alternative_routes || [])].filter(Boolean);
+    routes.forEach((r, rIdx) => {
+      const isBest = r.polyline === it.best_route.polyline;
+      const rr = (it.best_route?.congestion_ratio ?? 0);
+      const routeSeverity = rr >= redThreshold ? "red" : (rr >= yellowThreshold ? "yellow" : "green");
+      const stroke = routeSeverity === "red" ? "#d10000" : (routeSeverity === "yellow" ? "#f6c400" : (isBest ? "#0aa84f" : "#3b82f6"));
+      const weight = isBest ? 6 : 4;
+      const path = google.maps.geometry.encoding.decodePath(r.polyline);
+      const pl = new google.maps.Polyline({
+        path,
+        geodesic: true,
+        strokeColor: stroke,
+        strokeOpacity: 0.85,
+        strokeWeight: weight,
+        map
+      });
+      monitorPolylines.push(pl);
+    });
+  });
+
+  document.getElementById("congestionList").innerHTML = html.join("\n") || "No monitored points yet.";
+  document.getElementById("mitigationOutput").value = mitigationBlocks.join("\n\n---\n\n");
+}
+
+async function showCongestionPoints() {
+  if (!originPlace?.place_id || !destinationPlace?.place_id) {
+    alert("Pick origin and destination first");
+    return;
+  }
+
+  clearMarkers(congestionMarkers);
+  document.getElementById("congestionList").innerHTML = "Loading...";
+  document.getElementById("mitigationOutput").value = "";
+
+  const radiusM = parseInt(document.getElementById("radiusM").value || "250", 10);
+  const url = `${API_BASE}/congestion/route-points` +
+    `?origin_place_id=${originPlace.place_id}` +
+    `&destination_place_id=${destinationPlace.place_id}` +
+    `&radius_m=${radiusM}`;
+
+  const res = await fetch(url);
+  const points = await res.json();
+
+  if (!Array.isArray(points) || points.length === 0) {
+    document.getElementById("congestionList").innerHTML = "No matched congestion points for this route.";
+    return;
+  }
+
+  const items = [];
+  points.forEach((p, idx) => {
+    const loc = p.location;
+    const label = loc.name || loc.zone || `ID ${loc.id}`;
+    const ratio = (p.congestion_ratio ?? 0).toFixed(2);
+
+    const r = Math.max(0, Math.min(1, (p.congestion_ratio ?? 0)));
+    const red = Math.round(255 * r);
+    const green = Math.round(200 * (1 - r));
+    const color = `rgb(${red},${green},0)`;
+
+    const marker = new google.maps.Marker({
+      position: { lat: loc.lat, lng: loc.lon },
+      map,
+      label: `${idx + 1}`,
+      icon: {
+        path: google.maps.SymbolPath.CIRCLE,
+        scale: 8,
+        fillColor: color,
+        fillOpacity: 1,
+        strokeColor: "#111",
+        strokeWeight: 1
+      }
+    });
+    congestionMarkers.push(marker);
+
+    items.push(`<div style="margin-bottom:8px;"><b>${idx + 1}. ${label}</b><br/>zone: ${loc.zone || "-"}<br/>congestion_ratio: ${ratio}</div>`);
+  });
+
+  document.getElementById("congestionList").innerHTML = items.join("\n");
+
+  const overall = points[0]?.congestion_ratio ?? 0;
+  const mitRes = await fetch(`${API_BASE}/mitigation`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      route_summary: points[0]?.matched_route_summary || null,
+      congestion_ratio: overall,
+      congested_points: points,
+      context: null
+    })
+  });
+
+  if (mitRes.ok) {
+    const m = await mitRes.json();
+    document.getElementById("mitigationOutput").value = m.output || "";
+  }
+}
+
+/* ---------------- DRAW ROUTE ---------------- */
+function drawRoute(encodedPolyline) {
+  // Remove previous route
+  if (currentPolyline) {
+    currentPolyline.setMap(null);
+  }
+
+  const path = google.maps.geometry.encoding.decodePath(encodedPolyline);
+
+  currentPolyline = new google.maps.Polyline({
+    path: path,
+    geodesic: true,
+    strokeColor: "#0066FF",
+    strokeOpacity: 0.9,
+    strokeWeight: 6,
+    map: map
+  });
+
+  // 🔥 Auto-fit route in viewport
+  const bounds = new google.maps.LatLngBounds();
+  path.forEach(point => bounds.extend(point));
+  map.fitBounds(bounds);
+}
+</script>
+
+</body>
+</html>
+
+
+
+<!-- <!DOCTYPE html>
+<html>
+<head>
+  <title>Best Route Finder</title>
+  <meta charset="utf-8" />
+  <style>
+    body { font-family: Arial, sans-serif; }
+    #map { height: 500px; width: 100%; }
+    .info { margin-top: 10px; }
+  </style>
+</head>
+<body>
+
+<h2>🚗 Best Route Finder (Multiple Routes)</h2>
+<div id="map"></div>
+<div class="info" id="route-info"></div>
+
+<script>
+  let map;
+  let directionsService;
+  let renderers = [];
+
+  const ORIGIN = { lat: 26.8497, lng: 80.9462 };
+  const DEST = { lat: 26.8541, lng: 80.9476 };
+
+  function initMap() {
+    map = new google.maps.Map(document.getElementById("map"), {
+      zoom: 14,
+      center: ORIGIN
+    });
+
+    directionsService = new google.maps.DirectionsService();
+
+    // START & END MARKERS
+    new google.maps.Marker({
+      position: ORIGIN,
+      map: map,
+      label: "A"
+    });
+
+    new google.maps.Marker({
+      position: DEST,
+      map: map,
+      label: "B"
+    });
+
+    calculateRoutes();
+  }
+
+  function calculateRoutes() {
+    const request = {
+      origin: ORIGIN,
+      destination: DEST,
+      travelMode: google.maps.TravelMode.DRIVING,
+      provideRouteAlternatives: true,
+      drivingOptions: {
+        departureTime: new Date(),
+        trafficModel: "bestguess"
+      }
+    };
+
+    directionsService.route(request, function (result, status) {
+      if (status === "OK") {
+        drawRoutes(result);
+      } else {
+        alert("Directions failed: " + status);
+      }
+    });
+  }
+
+  function drawRoutes(result) {
+    const colors = ["#1abc9c", "#e67e22", "#3498db"]; // green, orange, blue
+    const routes = result.routes;
+
+    document.getElementById("route-info").innerHTML = "";
+
+    routes.slice(0, 3).forEach((route, index) => {
+      const renderer = new google.maps.DirectionsRenderer({
+        map: map,
+        directions: result,
+        routeIndex: index,
+        suppressMarkers: true,
+        polylineOptions: {
+          strokeColor: colors[index],
+          strokeOpacity: 0.9,
+          strokeWeight: index === 0 ? 7 : 5
+        }
+      });
+
+      renderers.push(renderer);
+
+      const leg = route.legs[0];
+
+      document.getElementById("route-info").innerHTML += `
+        <p>
+          <b>Route ${index + 1}</b><br>
+          Distance: ${leg.distance.text}<br>
+          Duration (traffic): ${leg.duration_in_traffic.text}
+        </p>
+      `;
+    });
+  }
+</script>
+
+<script
+  src="https://maps.googleapis.com/maps/api/js?key=AIzaSyDe0YsQKHUasnqU6jnQiTIbvtbleBrqwuU&callback=initMap"
+  async defer>
+</script>
+
+</body>
+</html> -->

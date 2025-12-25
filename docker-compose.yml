@@ -1,0 +1,12 @@
+services:
+  app:
+    build: .
+    image: map-bst-route:latest
+    ports:
+      - "8000:8000"
+    environment:
+      GOOGLE_API_KEY: ${GOOGLE_API_KEY:?set GOOGLE_API_KEY in your environment or .env file}
+      GOOGLE_MAPS_JS_KEY: ${GOOGLE_MAPS_JS_KEY:-}
+      DB_PATH: /data/app.db
+    volumes:
+      - ./app.db:/data/app.db
